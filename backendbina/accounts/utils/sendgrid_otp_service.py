@@ -1,5 +1,5 @@
 # accounts/utils/sendgrid_otp_service.py
-import random
+import secrets
 from datetime import timedelta
 from django.utils import timezone
 from sendgrid import SendGridAPIClient
@@ -8,8 +8,10 @@ from django.conf import settings
 
 
 def generar_codigo_otp() -> str:
-    """Genera un código OTP de 6 dígitos"""
-    return str(random.randint(100000, 999999))
+    """
+    Genera un código OTP de 6 dígitos usando secrets (criptográficamente seguro)
+    """
+    return str(secrets.randbelow(900000) + 100000)
 
 
 def enviar_otp_email(correo: str, codigo_otp: str) -> bool:

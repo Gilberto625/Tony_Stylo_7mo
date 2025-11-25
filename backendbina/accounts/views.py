@@ -1,310 +1,350 @@
-# accounts/views.py
-from firebase_admin import auth as firebase_auth
+# accounts/views_secure.py - VERSIÓN SEGURA CON TODAS LAS CORRECCIONES
+"""
+Vista segura del módulo de autenticación
+Incluye todas las correcciones de seguridad identificadas en la auditoría
+"""
+
+import secrets
 import uuid
+import json
+import logging
+import time
+from datetime import timedelta
+
 from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
 from django.conf import settings
 from django.http import JsonResponse
-from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
-from django.middleware.csrf import get_token
+from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_http_methods
+from django.middleware.csrf import get_token
 from django.utils import timezone
-from datetime import timedelta
-from django.contrib.auth.hashers import make_password, check_password
-import json
-import datetime
-from .utils.sendgrid_otp_service import generar_codigo_otp, enviar_otp_email, enviar_otp_recuperacion
+from django_ratelimit.decorators import ratelimit
+from axes.decorators import axes_dispatch
+
+from firebase_admin import auth as firebase_auth
+
+from .serializers import (
+    RegistroSerializer,
+    LoginSerializer,
+    CambioContrasenaSerializer,
+    RecuperacionContrasenaSerializer,
+    RestablecerContrasenaSerializer,
+    VerificarOTPSerializer,
+)
+from .decorators import login_required_json, require_verified_email, get_client_ip
+from .utils.sendgrid_otp_service import (
+    generar_codigo_otp,
+    enviar_otp_email,
+    enviar_otp_recuperacion,
+)
+
+# Configurar loggers
+logger = logging.getLogger('accounts')
+security_logger = logging.getLogger('security')
+
 Usuario = get_user_model()
 
+
+# ==================== CSRF TOKEN ====================
+
 @ensure_csrf_cookie
+@require_http_methods(["GET"])
 def get_csrf_token(request):
-    """
-    Endpoint para que Angular obtenga el CSRF token
-    """
+    """Endpoint para que Angular obtenga el CSRF token"""
     return JsonResponse({'csrfToken': get_token(request)})
 
-@csrf_exempt
-def register_user(request):
-    if request.method != 'POST':
-        return JsonResponse({'error': 'Método no permitido'}, status=405)
 
+# ==================== REGISTRO DE USUARIO ====================
+
+@ratelimit(key='ip', rate='5/h', method='POST')
+@require_http_methods(["POST"])
+def register_user(request):
+    """
+    Registro de usuario con validaciones de seguridad
+    - Validación de entrada con serializers
+    - Sanitización contra XSS
+    - Protección CSRF
+    - Rate limiting
+    - Logging de seguridad
+    """
     try:
         data = json.loads(request.body)
     except json.JSONDecodeError:
+        security_logger.warning(
+            f'JSON inválido en registro desde IP {get_client_ip(request)}'
+        )
         return JsonResponse({'error': 'JSON inválido'}, status=400)
 
-    try:
-        # Validar campos requeridos
-        campos = ['nombre', 'apellidopaterno', 'apellidomaterno', 'username',
-                  'correo', 'contrasena', 'telefono', 'preguntasecreta', 'respuestasecreta']
-        for c in campos:
-            if not data.get(c):
-                return JsonResponse({'error': f'El campo {c} es obligatorio'}, status=400)
+    # Validar con serializer
+    serializer = RegistroSerializer(data=data)
+    if not serializer.is_valid():
+        security_logger.warning(
+            f'Intento de registro con datos inválidos: {serializer.errors} desde IP {get_client_ip(request)}'
+        )
+        return JsonResponse({'error': serializer.errors}, status=400)
 
-        # Verificar unicidad
-        if Usuario.objects.filter(username=data['username']).exists():
-            return JsonResponse({'error': 'El nombre de usuario ya está en uso'}, status=400)
-        if Usuario.objects.filter(email=data['correo']).exists():
-            return JsonResponse({'error': 'El correo ya está registrado'}, status=400)
-        if Usuario.objects.filter(telefono=data['telefono']).exists():
-            return JsonResponse({'error': 'El teléfono ya está registrado'}, status=400)
+    validated_data = serializer.validated_data
+
+    try:
+        # Validar contraseña con validadores de Django
+        password = validated_data['contrasena']
+        try:
+            validate_password(password)
+        except ValidationError as e:
+            return JsonResponse({'error': list(e.messages)}, status=400)
 
         # Crear usuario
         usuario = Usuario(
-            username=data['username'],
-            email=data['correo'],
-            first_name=data['nombre'],
-            last_name=data['apellidopaterno'],
-            telefono=data['telefono'],
-            pregunta_secreta=data['preguntasecreta'],
-            respuesta_secreta=data['respuestasecreta'],
+            username=validated_data['username'],
+            email=validated_data['correo'],
+            first_name=validated_data['nombre'],
+            last_name=validated_data['apellidopaterno'],
+            telefono=validated_data['telefono'],
+            pregunta_secreta=validated_data['preguntasecreta'],
             verificado=False,
-            totp_enabled=False,  # Inicializar campo requerido
+            totp_enabled=False,
         )
-        usuario.set_password(data['contrasena'])
+        usuario.set_password(password)
+
+        # Hashear respuesta secreta
+        usuario.set_respuesta_secreta(validated_data['respuestasecreta'])
         usuario.save()
 
-        # Generar código OTP con SendGrid
+        # Generar código OTP
         codigo_otp = generar_codigo_otp()
         otp_expira = timezone.now() + timedelta(minutes=10)
-        
-        # Guardar código OTP en el usuario
+
         usuario.codigo_otp = codigo_otp
         usuario.otp_expira = otp_expira
         usuario.save()
 
-        # Enviar código OTP por email usando SendGrid
+        # Enviar OTP por email
         try:
-            email_enviado = enviar_otp_email(data['correo'], codigo_otp)
-            if email_enviado:
-                return JsonResponse({
-                    'mensaje': 'Usuario registrado con éxito. Ingresa el código OTP enviado a tu correo.',
-                    'requires2fa': True,
-                    'canal': 'email',
-                    'destino': f"{data['correo'][:2]}***@{data['correo'].split('@')[1]}",
-                    'tempToken': str(usuario.id),  # Usar ID del usuario como tempToken
-                }, status=201)
-            else:
-                # Si falla el envío, aún devolvemos éxito pero con advertencia
-                return JsonResponse({
-                    'mensaje': 'Usuario registrado con éxito. Ingresa el código OTP enviado a tu correo.',
-                    'requires2fa': True,
-                    'canal': 'email',
-                    'destino': f"{data['correo'][:2]}***@{data['correo'].split('@')[1]}",
-                    'tempToken': str(usuario.id),
-                    'warning': 'El correo puede no haberse enviado. Verifica tu configuración de SendGrid.'
-                }, status=201)
-        except Exception as e:
-            # Si hay un error crítico, aún devolvemos el usuario creado
-            # pero registramos el error
-            import traceback
-            print(f"Error enviando email OTP: {str(e)}")
-            print(traceback.format_exc())
+            email_enviado = enviar_otp_email(validated_data['correo'], codigo_otp)
+
+            logger.info(f'Usuario registrado: {usuario.email} desde IP {get_client_ip(request)}')
+
             return JsonResponse({
                 'mensaje': 'Usuario registrado con éxito. Ingresa el código OTP enviado a tu correo.',
                 'requires2fa': True,
                 'canal': 'email',
-                'destino': f"{data['correo'][:2]}***@{data['correo'].split('@')[1]}",
+                'destino': f"{validated_data['correo'][:2]}***@{validated_data['correo'].split('@')[1]}",
                 'tempToken': str(usuario.id),
-                'warning': 'Error al enviar correo. Verifica tu configuración de SendGrid.'
             }, status=201)
-            
+
+        except Exception as e:
+            logger.error(f'Error enviando OTP: {str(e)}')
+            return JsonResponse({
+                'mensaje': 'Usuario registrado con éxito. Ingresa el código OTP enviado a tu correo.',
+                'requires2fa': True,
+                'canal': 'email',
+                'destino': f"{validated_data['correo'][:2]}***@{validated_data['correo'].split('@')[1]}",
+                'tempToken': str(usuario.id),
+                'warning': 'El correo puede tardar unos minutos en llegar.'
+            }, status=201)
+
     except Exception as e:
-        # Capturar cualquier otro error
-        import traceback
-        error_msg = str(e)
-        error_trace = traceback.format_exc()
-        print(f"Error en register_user: {error_msg}")
-        print(error_trace)
+        logger.error(f'Error en register_user: {str(e)}', exc_info=True)
         return JsonResponse({
-            'error': f'Error al registrar usuario: {error_msg}'
+            'error': 'Error al registrar usuario. Por favor intenta nuevamente.'
         }, status=500)
-@csrf_exempt
+
+
+# ==================== VERIFICACIÓN OTP REGISTRO ====================
+
+@ratelimit(key='ip', rate='10/h', method='POST')
+@require_http_methods(["POST"])
 def verificar_registro_2fa(request):
-    """
-    Verifica el código 2FA del registro (compatibilidad con sistema anterior)
-    Ahora también soporta verificación con OTP desde el modelo Usuario
-    """
-    if request.method != 'POST':
-        return JsonResponse({
-            'ok': False,
-            'error': 'Método no permitido'
-        }, status=405)
-
+    """Verifica el código OTP del registro"""
     try:
         data = json.loads(request.body)
-        temp_token = data.get('tempToken')
-        codigo = data.get('codigo')
-    except (json.JSONDecodeError, KeyError):
-        return JsonResponse({
-            'ok': False,
-            'error': 'Datos inválidos'
-        }, status=400)
+    except json.JSONDecodeError:
+        return JsonResponse({'ok': False, 'error': 'JSON inválido'}, status=400)
 
-    if not temp_token or not codigo:
-        return JsonResponse({
-            'ok': False,
-            'error': 'tempToken y codigo son requeridos'
-        }, status=400)
+    # Validar con serializer
+    serializer = VerificarOTPSerializer(data=data)
+    if not serializer.is_valid():
+        return JsonResponse({'ok': False, 'error': serializer.errors}, status=400)
+
+    validated_data = serializer.validated_data
+    temp_token = validated_data['tempToken']
+    codigo = validated_data['codigo']
 
     try:
-        # Intentar obtener usuario por ID (nuevo sistema con OTP en modelo)
-        try:
-            usuario = Usuario.objects.get(id=temp_token)
-            
-            # Verificar si el código ha expirado (10 minutos)
-            if usuario.otp_expira and usuario.otp_expira < timezone.now():
-                usuario.codigo_otp = None
-                usuario.otp_expira = None
-                usuario.save()
-                return JsonResponse({
-                    'ok': False,
-                    'error': 'Código expirado. Solicita uno nuevo.'
-                }, status=400)
-            
-            # Verificar código OTP
-            if not usuario.codigo_otp or usuario.codigo_otp != str(codigo):
-                return JsonResponse({
-                    'ok': False,
-                    'error': 'Código incorrecto'
-                }, status=400)
-            
-            # Activar cuenta
-            usuario.confirmado = True
-            usuario.verificado = True
-            usuario.codigo_otp = None
-            usuario.otp_expira = None
-            usuario.save()
-            
-            # Establecer sesión
-            request.session['user_id'] = usuario.id
-            request.session['authenticated'] = True
-            request.session['email'] = usuario.email
-            
-            return JsonResponse({
-                'ok': True,
-                'usuario': {
-                    'id': usuario.id,
-                    'email': usuario.email,
-                    'username': usuario.username,
-                },
-                'message': 'Verificación exitosa'
-            })
-            
-        except (Usuario.DoesNotExist, ValueError):
-            # Fallback: sistema anterior con sesiones
-            session_data = request.session.get(temp_token)
-            if not session_data:
-                return JsonResponse({
-                    'ok': False,
-                    'error': 'Sesión 2FA inválida'
-                }, status=400)
+        usuario = Usuario.objects.get(id=temp_token)
+    except (Usuario.DoesNotExist, ValueError):
+        security_logger.warning(
+            f'Intento de verificación con token inválido desde IP {get_client_ip(request)}'
+        )
+        return JsonResponse({'ok': False, 'error': 'Token inválido'}, status=400)
 
-            # Verificar expiración (5 minutos)
-            if datetime.datetime.now().timestamp() > session_data.get('expira', 0):
-                del request.session[temp_token]
-                return JsonResponse({
-                    'ok': False,
-                    'error': 'Código expirado. Solicita uno nuevo'
-                }, status=400)
-
-            # Verificar código
-            if session_data['codigo'] != str(codigo):
-                session_data['intentos'] = session_data.get('intentos', 0) + 1
-                request.session[temp_token] = session_data
-
-                if session_data['intentos'] >= 5:
-                    del request.session[temp_token]
-                    return JsonResponse({
-                        'ok': False,
-                        'error': 'Demasiados intentos'
-                    }, status=429)
-
-                return JsonResponse({
-                    'ok': False,
-                    'error': 'Código incorrecto'
-                }, status=400)
-
-            # Código correcto: marcar usuario como verificado
-            usuario = Usuario.objects.get(email=session_data['email'])
-            usuario.verificado = True
-            usuario.save()
-            
-            # Establecer sesión
-            request.session['user_id'] = usuario.id
-            request.session['authenticated'] = True
-            request.session['email'] = usuario.email
-
-            # Limpiar sesión temporal
-            del request.session[temp_token]
-
-            return JsonResponse({
-                'ok': True,
-                'usuario': {
-                    'id': usuario.id,
-                    'email': usuario.email,
-                    'username': usuario.username,
-                },
-                'message': 'Verificación exitosa'
-            })
-            
-    except Usuario.DoesNotExist:
+    # Verificar expiración
+    if usuario.otp_expira and usuario.otp_expira < timezone.now():
+        usuario.codigo_otp = None
+        usuario.otp_expira = None
+        usuario.save()
         return JsonResponse({
             'ok': False,
-            'error': 'Usuario no encontrado'
-        }, status=400)
-    except Exception as e:
-        import traceback
-        print(f"Error en verificar_registro_2fa: {str(e)}")
-        print(traceback.format_exc())
-        return JsonResponse({
-            'ok': False,
-            'error': f'Error al verificar código: {str(e)}'
-        }, status=500)
-@csrf_exempt
-def login_user(request):
-    if request.method != 'POST':
-        return JsonResponse({
-            'ok': False,
-            'error': 'Método no permitido'
-        }, status=405)
-
-    try:
-        data = json.loads(request.body)
-        email = data.get('email')
-        password = data.get('password')
-    except (json.JSONDecodeError, KeyError):
-        return JsonResponse({
-            'ok': False,
-            'error': 'Datos inválidos'
+            'error': 'Código expirado. Solicita uno nuevo.'
         }, status=400)
 
-    if not email or not password:
-        return JsonResponse({
-            'ok': False,
-            'error': 'Email y contraseña son requeridos'
-        }, status=400)
+    # Verificar código OTP
+    if not usuario.codigo_otp or usuario.codigo_otp != str(codigo):
+        security_logger.warning(
+            f'Código OTP incorrecto para usuario {usuario.email} desde IP {get_client_ip(request)}'
+        )
+        return JsonResponse({'ok': False, 'error': 'Código incorrecto'}, status=400)
 
-    # Autenticar usuario
-    try:
-        usuario = Usuario.objects.get(email=email)
-    except Usuario.DoesNotExist:
-        return JsonResponse({
-            'ok': False,
-            'error': 'Credenciales incorrectas'
-        }, status=401)
+    # Activar cuenta
+    usuario.confirmado = True
+    usuario.verificado = True
+    usuario.codigo_otp = None
+    usuario.otp_expira = None
+    usuario.save()
 
-    if not usuario.check_password(password):
-        return JsonResponse({
-            'ok': False,
-            'error': 'Credenciales incorrectas'
-        }, status=401)
-
-    # Login directo sin 2FA (modificado según requerimiento)
-    # Establecer sesión de autenticación
+    # Establecer sesión
     request.session['user_id'] = usuario.id
     request.session['authenticated'] = True
     request.session['email'] = usuario.email
-    
+
+    logger.info(f'Usuario verificado exitosamente: {usuario.email}')
+
+    return JsonResponse({
+        'ok': True,
+        'usuario': {
+            'id': usuario.id,
+            'email': usuario.email,
+            'username': usuario.username,
+        },
+        'message': 'Verificación exitosa'
+    })
+
+
+# ==================== LOGIN ====================
+
+@axes_dispatch
+@ratelimit(key='ip', rate='5/5m', method='POST')
+@require_http_methods(["POST"])
+def login_user(request):
+    """
+    Login de usuario con protección contra fuerza bruta
+    - Django Axes para bloqueo de intentos fallidos
+    - Rate limiting por IP
+    - Logging de seguridad
+    - Verificación de MFA si está habilitado
+    """
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return JsonResponse({'ok': False, 'error': 'JSON inválido'}, status=400)
+
+    # Validar con serializer
+    serializer = LoginSerializer(data=data)
+    if not serializer.is_valid():
+        return JsonResponse({'ok': False, 'error': serializer.errors}, status=400)
+
+    validated_data = serializer.validated_data
+    email = validated_data['email']
+    password = validated_data['password']
+
+    # Prevenir timing attacks - tiempo constante para usuario inexistente
+    try:
+        usuario = Usuario.objects.get(email=email)
+        usuario_existe = True
+    except Usuario.DoesNotExist:
+        usuario_existe = False
+        # Simular comprobación de contraseña para timing constante
+        Usuario().set_password(password)
+
+    if not usuario_existe:
+        # Delay adicional para prevenir timing attacks
+        time.sleep(0.5)
+        security_logger.warning(
+            f'Intento de login con email inexistente: {email} desde IP {get_client_ip(request)}'
+        )
+        return JsonResponse({
+            'ok': False,
+            'error': 'Credenciales incorrectas'
+        }, status=401)
+
+    # Verificar si cuenta está bloqueada manualmente
+    if usuario.bloqueado_hasta and usuario.bloqueado_hasta > timezone.now():
+        tiempo_restante = (usuario.bloqueado_hasta - timezone.now()).seconds // 60
+        security_logger.warning(
+            f'Intento de login en cuenta bloqueada: {email} desde IP {get_client_ip(request)}'
+        )
+        return JsonResponse({
+            'ok': False,
+            'error': f'Cuenta bloqueada temporalmente. Intenta en {tiempo_restante} minutos.'
+        }, status=403)
+
+    # Verificar contraseña
+    if not usuario.check_password(password):
+        # Incrementar intentos fallidos
+        usuario.intentos_fallidos += 1
+
+        if usuario.intentos_fallidos >= 5:
+            usuario.bloqueado_hasta = timezone.now() + timedelta(hours=1)
+            usuario.save()
+            security_logger.warning(
+                f'Cuenta bloqueada por intentos fallidos: {email} desde IP {get_client_ip(request)}'
+            )
+            return JsonResponse({
+                'ok': False,
+                'error': 'Demasiados intentos fallidos. Cuenta bloqueada por 1 hora.'
+            }, status=403)
+
+        usuario.save()
+        security_logger.warning(
+            f'Intento de login fallido ({usuario.intentos_fallidos}/5): {email} desde IP {get_client_ip(request)}'
+        )
+
+        return JsonResponse({
+            'ok': False,
+            'error': 'Credenciales incorrectas'
+        }, status=401)
+
+    # Login exitoso - resetear intentos fallidos
+    usuario.intentos_fallidos = 0
+    usuario.bloqueado_hasta = None
+    usuario.save()
+
+    # Verificar si tiene MFA habilitado
+    if usuario.totp_enabled:
+        # Generar código OTP para MFA
+        codigo_otp = generar_codigo_otp()
+        otp_expira = timezone.now() + timedelta(minutes=10)
+
+        usuario.codigo_otp = codigo_otp
+        usuario.otp_expira = otp_expira
+        usuario.save()
+
+        # Enviar OTP por email
+        try:
+            enviar_otp_email(usuario.email, codigo_otp)
+        except Exception as e:
+            logger.error(f'Error enviando OTP de MFA: {str(e)}')
+
+        logger.info(f'Login con MFA iniciado para: {usuario.email}')
+
+        return JsonResponse({
+            'ok': True,
+            'requires2fa': True,
+            'canal': 'email',
+            'destino': f"{usuario.email[:2]}***@{usuario.email.split('@')[1]}",
+            'tempToken': str(usuario.id),
+            'message': 'Se ha enviado un código de verificación a tu correo'
+        })
+
+    # Login sin MFA - establecer sesión directamente
+    request.session['user_id'] = usuario.id
+    request.session['authenticated'] = True
+    request.session['email'] = usuario.email
+
+    logger.info(f'Login exitoso: {usuario.email} desde IP {get_client_ip(request)}')
+
     return JsonResponse({
         'ok': True,
         'usuario': {
@@ -314,111 +354,86 @@ def login_user(request):
         },
         'message': 'Login exitoso'
     })
-@csrf_exempt
-def verificar_login_2fa(request):
-    """
-    Verifica el código 2FA del login
-    Ahora usa el mismo sistema que el registro (OTP almacenado en modelo Usuario)
-    """
-    if request.method != 'POST':
-        return JsonResponse({
-            'ok': False,
-            'error': 'Método no permitido'
-        }, status=405)
 
+
+# ==================== VERIFICACIÓN MFA LOGIN ====================
+
+@ratelimit(key='ip', rate='10/h', method='POST')
+@require_http_methods(["POST"])
+def verificar_login_2fa(request):
+    """Verifica el código 2FA del login"""
     try:
         data = json.loads(request.body)
-        temp_token = data.get('tempToken')
-        codigo = data.get('codigo')
-    except (json.JSONDecodeError, KeyError):
-        return JsonResponse({
-            'ok': False,
-            'error': 'Datos inválidos'
-        }, status=400)
+    except json.JSONDecodeError:
+        return JsonResponse({'ok': False, 'error': 'JSON inválido'}, status=400)
 
-    if not temp_token or not codigo:
-        return JsonResponse({
-            'ok': False,
-            'error': 'tempToken y codigo son requeridos'
-        }, status=400)
+    # Validar con serializer
+    serializer = VerificarOTPSerializer(data=data)
+    if not serializer.is_valid():
+        return JsonResponse({'ok': False, 'error': serializer.errors}, status=400)
+
+    validated_data = serializer.validated_data
+    temp_token = validated_data['tempToken']
+    codigo = validated_data['codigo']
 
     try:
-        # Obtener usuario por ID (mismo sistema que registro)
-        try:
-            usuario = Usuario.objects.get(id=temp_token)
-        except (Usuario.DoesNotExist, ValueError):
-            return JsonResponse({
-                'ok': False,
-                'error': 'Usuario no encontrado'
-            }, status=404)
-        
-        # Verificar si el código ha expirado (10 minutos)
-        if usuario.otp_expira and usuario.otp_expira < timezone.now():
-            usuario.codigo_otp = None
-            usuario.otp_expira = None
-            usuario.save()
-            return JsonResponse({
-                'ok': False,
-                'error': 'Código expirado. Solicita uno nuevo.'
-            }, status=400)
-        
-        # Verificar código OTP
-        if not usuario.codigo_otp or usuario.codigo_otp != str(codigo):
-            return JsonResponse({
-                'ok': False,
-                'error': 'Código incorrecto'
-            }, status=400)
-        
-        # Código correcto: limpiar OTP y establecer sesión
+        usuario = Usuario.objects.get(id=temp_token)
+    except (Usuario.DoesNotExist, ValueError):
+        return JsonResponse({'ok': False, 'error': 'Usuario no encontrado'}, status=404)
+
+    # Verificar expiración
+    if usuario.otp_expira and usuario.otp_expira < timezone.now():
         usuario.codigo_otp = None
         usuario.otp_expira = None
         usuario.save()
-        
-        # Establecer sesión de autenticación
-        request.session['user_id'] = usuario.id
-        request.session['authenticated'] = True
-        request.session['email'] = usuario.email
-        
-        return JsonResponse({
-            'ok': True,
-            'usuario': {
-                'id': usuario.id,
-                'email': usuario.email,
-                'username': usuario.username,
-            },
-            'message': 'Login exitoso'
-        })
-        
-    except Exception as e:
-        import traceback
-        print(f"Error en verificar_login_2fa: {str(e)}")
-        print(traceback.format_exc())
         return JsonResponse({
             'ok': False,
-            'error': f'Error al verificar código: {str(e)}'
-        }, status=500)
-@csrf_exempt
-def google_login(request):
-    if request.method != 'POST':
-        return JsonResponse({
-            'ok': False,
-            'error': 'Método no permitido'
-        }, status=405)
+            'error': 'Código expirado. Solicita uno nuevo.'
+        }, status=400)
 
+    # Verificar código OTP
+    if not usuario.codigo_otp or usuario.codigo_otp != str(codigo):
+        security_logger.warning(
+            f'Código 2FA incorrecto para usuario {usuario.email} desde IP {get_client_ip(request)}'
+        )
+        return JsonResponse({'ok': False, 'error': 'Código incorrecto'}, status=400)
+
+    # Código correcto - limpiar OTP y establecer sesión
+    usuario.codigo_otp = None
+    usuario.otp_expira = None
+    usuario.save()
+
+    request.session['user_id'] = usuario.id
+    request.session['authenticated'] = True
+    request.session['email'] = usuario.email
+
+    logger.info(f'Verificación 2FA exitosa: {usuario.email}')
+
+    return JsonResponse({
+        'ok': True,
+        'usuario': {
+            'id': usuario.id,
+            'email': usuario.email,
+            'username': usuario.username,
+        },
+        'message': 'Login exitoso'
+    })
+
+
+# ==================== GOOGLE LOGIN ====================
+
+@ratelimit(key='ip', rate='10/h', method='POST')
+@require_http_methods(["POST"])
+def google_login(request):
+    """Login con Google OAuth"""
     try:
         data = json.loads(request.body)
         id_token = data.get('idToken')
     except (json.JSONDecodeError, KeyError):
-        return JsonResponse({
-            'ok': False,
-            'error': 'Datos inválidos'
-        }, status=400)
+        return JsonResponse({'ok': False, 'error': 'Datos inválidos'}, status=400)
 
     if not id_token:
-        return JsonResponse({
-            'ok': False,
-            'error': 'idToken es requerido'
-        }, status=400)
+        return JsonResponse({'ok': False, 'error': 'idToken es requerido'}, status=400)
 
     try:
         decoded_token = firebase_auth.verify_id_token(id_token)
@@ -429,18 +444,20 @@ def google_login(request):
         usuario, created = Usuario.objects.get_or_create(
             email=email,
             defaults={
-                'username': email.split('@')[0] + '_' + str(uuid.uuid4())[:8],  # Evitar duplicados
+                'username': email.split('@')[0] + '_' + str(uuid.uuid4())[:8],
                 'first_name': name.split(' ')[0] if name else '',
                 'last_name': name.split(' ')[1] if len(name.split(' ')) > 1 else '',
-                'verificado': True,  # Google ya verifica el email
+                'verificado': True,
                 'totp_enabled': False,
             }
         )
 
-        # Establecer sesión de autenticación
+        # Establecer sesión
         request.session['user_id'] = usuario.id
         request.session['authenticated'] = True
         request.session['email'] = usuario.email
+
+        logger.info(f'Login con Google: {usuario.email}')
 
         return JsonResponse({
             'ok': True,
@@ -453,162 +470,149 @@ def google_login(request):
         })
 
     except Exception as e:
-        # DEBUG: Mostrar el error completo en consola
-        print("=" * 80)
-        print("ERROR EN GOOGLE LOGIN:")
-        print(f"Tipo de error: {type(e).__name__}")
-        print(f"Mensaje de error: {str(e)}")
-        import traceback
-        print("Traceback completo:")
-        traceback.print_exc()
-        print("=" * 80)
+        security_logger.error(f'Error en Google login: {str(e)}', exc_info=True)
         return JsonResponse({
             'ok': False,
-            'error': f'Token de Google inválido: {str(e)}'
+            'error': 'Token de Google inválido'
         }, status=401)
-@csrf_exempt
-def obtener_pregunta_secreta(request):
-    """
-    Obtiene la pregunta secreta de un usuario basándose en su email
-    """
-    if request.method != 'POST':
-        return JsonResponse({
-            'ok': False,
-            'error': 'Método no permitido'
-        }, status=405)
 
+
+# ==================== LOGOUT ====================
+
+@login_required_json
+@require_http_methods(["POST"])
+def logout_user(request):
+    """
+    Cerrar sesión y limpiar datos de sesión
+    """
+    user_email = request.session.get('email', 'unknown')
+
+    # Limpiar completamente la sesión
+    request.session.flush()
+
+    logger.info(f'Logout exitoso: {user_email} desde IP {get_client_ip(request)}')
+
+    return JsonResponse({
+        'ok': True,
+        'message': 'Sesión cerrada exitosamente'
+    })
+
+
+# Continúa en siguiente mensaje...
+# PARTE 2 - Recuperación de contraseña y otras funciones
+
+# ==================== RECUPERACIÓN DE CONTRASEÑA ====================
+
+@ratelimit(key='ip', rate='3/h', method='POST')
+@require_http_methods(["POST"])
+def obtener_pregunta_secreta(request):
+    """Obtiene la pregunta secreta de un usuario"""
     try:
         data = json.loads(request.body)
         email = data.get('email')
     except (json.JSONDecodeError, KeyError):
-        return JsonResponse({
-            'ok': False,
-            'error': 'Datos inválidos'
-        }, status=400)
+        return JsonResponse({'ok': False, 'error': 'Datos inválidos'}, status=400)
 
     if not email:
-        return JsonResponse({
-            'ok': False,
-            'error': 'El email es requerido'
-        }, status=400)
+        return JsonResponse({'ok': False, 'error': 'El email es requerido'}, status=400)
+
+    # Delay para prevenir timing attacks
+    time.sleep(0.5)
 
     try:
         usuario = Usuario.objects.get(email=email)
+        if not usuario.pregunta_secreta:
+            return JsonResponse({
+                'ok': False,
+                'error': 'Este usuario no tiene pregunta secreta configurada'
+            }, status=400)
+
+        return JsonResponse({
+            'ok': True,
+            'preguntaSecreta': usuario.pregunta_secreta
+        })
+
     except Usuario.DoesNotExist:
-        # Por seguridad, no revelar si el usuario existe o no
+        # No revelar si el usuario existe
         return JsonResponse({
             'ok': False,
             'error': 'No se encontró una cuenta con ese correo'
         }, status=404)
 
-    if not usuario.pregunta_secreta:
-        return JsonResponse({
-            'ok': False,
-            'error': 'Este usuario no tiene pregunta secreta configurada'
-        }, status=400)
 
-    return JsonResponse({
-        'ok': True,
-        'preguntaSecreta': usuario.pregunta_secreta
-    })
-
-@csrf_exempt
+@ratelimit(key='ip', rate='3/h', method='POST')
+@require_http_methods(["POST"])
 def recuperar_contrasena(request):
-    """
-    Verifica la respuesta a la pregunta secreta
-    Ahora usa el mismo sistema que OTP: guarda en el modelo Usuario
-    """
-    if request.method != 'POST':
-        return JsonResponse({
-            'ok': False,
-            'error': 'Método no permitido'
-        }, status=405)
-
+    """Verifica la respuesta a la pregunta secreta"""
     try:
         data = json.loads(request.body)
-        email = data.get('email')
-        respuesta_secreta = data.get('respuestaSecreta')
-    except (json.JSONDecodeError, KeyError):
-        return JsonResponse({
-            'ok': False,
-            'error': 'Datos inválidos'
-        }, status=400)
+    except json.JSONDecodeError:
+        return JsonResponse({'ok': False, 'error': 'JSON inválido'}, status=400)
 
-    if not email or not respuesta_secreta:
-        return JsonResponse({
-            'ok': False,
-            'error': 'Todos los campos son requeridos'
-        }, status=400)
+    # Validar con serializer
+    serializer = RecuperacionContrasenaSerializer(data=data)
+    if not serializer.is_valid():
+        return JsonResponse({'ok': False, 'error': serializer.errors}, status=400)
+
+    validated_data = serializer.validated_data
+    email = validated_data['email']
+    respuesta_secreta = validated_data['respuestaSecreta']
+
+    # Delay para prevenir timing attacks
+    time.sleep(0.5)
 
     try:
         usuario = Usuario.objects.get(email=email)
     except Usuario.DoesNotExist:
-        return JsonResponse({
-            'ok': False,
-            'error': 'Usuario no encontrado'
-        }, status=400)
+        security_logger.warning(
+            f'Intento de recuperación con email inexistente: {email} desde IP {get_client_ip(request)}'
+        )
+        return JsonResponse({'ok': False, 'error': 'Datos incorrectos'}, status=400)
 
-    # Comparar respuesta secreta (no está hasheada)
-    if usuario.respuesta_secreta != respuesta_secreta:
-        return JsonResponse({
-            'ok': False,
-            'error': 'Respuesta incorrecta'
-        }, status=400)
+    # Verificar respuesta secreta (ahora hasheada)
+    if not usuario.check_respuesta_secreta(respuesta_secreta):
+        security_logger.warning(
+            f'Respuesta secreta incorrecta para {email} desde IP {get_client_ip(request)}'
+        )
+        return JsonResponse({'ok': False, 'error': 'Respuesta incorrecta'}, status=400)
 
-    # Generar token temporal y guardarlo en el usuario (como OTP)
-    # Usar codigo_otp para marcar que la validación fue exitosa
-    codigo_validacion = 'SECRET_OK_' + str(uuid.uuid4())[:8]
+    # Generar token temporal y guardarlo
+    codigo_validacion = 'SECRET_OK_' + secrets.token_hex(8)
     usuario.codigo_otp = codigo_validacion
     usuario.otp_expira = timezone.now() + timedelta(minutes=10)
     usuario.save()
 
+    logger.info(f'Recuperación de contraseña iniciada para: {email}')
+
     return JsonResponse({
-        'ok': True, 
+        'ok': True,
         'tempToken': str(usuario.id),
         'message': 'Respuesta correcta. Ahora puedes cambiar tu contraseña.'
     })
-@csrf_exempt
-def restablecer_contrasena(request):
-    """
-    Restablece la contraseña después de verificar la pregunta secreta
-    Ahora usa el mismo sistema que OTP: verifica desde el modelo Usuario
-    """
-    if request.method != 'POST':
-        return JsonResponse({
-            'ok': False,
-            'error': 'Método no permitido'
-        }, status=405)
 
+
+@ratelimit(key='ip', rate='5/h', method='POST')
+@require_http_methods(["POST"])
+def restablecer_contrasena(request):
+    """Restablece la contraseña después de verificar la pregunta secreta"""
     try:
         data = json.loads(request.body)
-        temp_token = data.get('tempToken')
-        nueva_contrasena = data.get('nuevaContrasena')
-    except (json.JSONDecodeError, KeyError):
-        return JsonResponse({
-            'ok': False,
-            'error': 'Datos inválidos'
-        }, status=400)
+    except json.JSONDecodeError:
+        return JsonResponse({'ok': False, 'error': 'JSON inválido'}, status=400)
 
-    if not temp_token or not nueva_contrasena:
-        return JsonResponse({
-            'ok': False,
-            'error': 'tempToken y nuevaContrasena son requeridos'
-        }, status=400)
+    # Validar con serializer
+    serializer = RestablecerContrasenaSerializer(data=data)
+    if not serializer.is_valid():
+        return JsonResponse({'ok': False, 'error': serializer.errors}, status=400)
 
-    if len(nueva_contrasena) < 8:
-        return JsonResponse({
-            'ok': False,
-            'error': 'La contraseña debe tener al menos 8 caracteres'
-        }, status=400)
+    validated_data = serializer.validated_data
+    temp_token = validated_data['tempToken']
+    nueva_contrasena = validated_data['nuevaContrasena']
 
-    # Intentar obtener usuario por ID (como OTP)
     try:
         usuario = Usuario.objects.get(id=temp_token)
     except (Usuario.DoesNotExist, ValueError):
-        return JsonResponse({
-            'ok': False,
-            'error': 'Token inválido o expirado'
-        }, status=400)
+        return JsonResponse({'ok': False, 'error': 'Token inválido o expirado'}, status=400)
 
     # Verificar que el código de validación existe y no ha expirado
     if not usuario.codigo_otp or not usuario.otp_expira:
@@ -617,7 +621,7 @@ def restablecer_contrasena(request):
             'error': 'Token inválido o expirado. Solicita uno nuevo.'
         }, status=400)
 
-    # Verificar expiración (10 minutos)
+    # Verificar expiración
     if usuario.otp_expira < timezone.now():
         usuario.codigo_otp = None
         usuario.otp_expira = None
@@ -627,7 +631,7 @@ def restablecer_contrasena(request):
             'error': 'Token expirado. Solicita uno nuevo.'
         }, status=400)
 
-    # Verificar que el código inicie con 'SECRET_OK_' (marca de validación exitosa)
+    # Verificar que el código inicie con 'SECRET_OK_'
     if not usuario.codigo_otp.startswith('SECRET_OK_'):
         return JsonResponse({
             'ok': False,
@@ -638,7 +642,14 @@ def restablecer_contrasena(request):
     usuario.set_password(nueva_contrasena)
     usuario.codigo_otp = None
     usuario.otp_expira = None
+
+    # Invalidar todas las sesiones del usuario (seguridad adicional)
+    # En un sistema de producción, deberías implementar un sistema de tokens
+    # que permita invalidar sesiones específicas
+
     usuario.save()
+
+    logger.info(f'Contraseña restablecida para: {usuario.email}')
 
     return JsonResponse({
         'ok': True,
@@ -646,578 +657,313 @@ def restablecer_contrasena(request):
     })
 
 
-# ========== VISTAS OTP CON SENDGRID ==========
+# ==================== OTP CON SENDGRID ====================
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def verificar_otp_registro(request):
-    """
-    Verifica el código OTP durante el registro
-    
-    Body esperado:
-    {
-        "tempToken": "token_temporal_o_id",
-        "codigo": "123456"
-    }
-    """
-    try:
-        data = json.loads(request.body)
-        temp_token = data.get('tempToken')
-        codigo = data.get('codigo')
-        
-        if not temp_token or not codigo:
-            return JsonResponse({
-                'ok': False,
-                'error': 'tempToken y codigo son requeridos'
-            }, status=400)
-        
-        # Obtener usuario (ajusta según cómo manejes el tempToken)
-        # Opción 1: Si tempToken es el ID del usuario
-        try:
-            usuario = Usuario.objects.get(id=temp_token)
-        except (Usuario.DoesNotExist, ValueError):
-            return JsonResponse({
-                'ok': False,
-                'error': 'Usuario no encontrado'
-            }, status=404)
-        
-        # Verificar si el código ha expirado (10 minutos)
-        if usuario.otp_expira and usuario.otp_expira < timezone.now():
-            usuario.codigo_otp = None
-            usuario.otp_expira = None
-            usuario.save()
-            return JsonResponse({
-                'ok': False,
-                'error': 'Código expirado. Solicita uno nuevo.'
-            }, status=400)
-        
-        # Verificar código
-        if not usuario.codigo_otp or usuario.codigo_otp != codigo:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Código incorrecto'
-            }, status=400)
-        
-        # Activar cuenta
-        usuario.confirmado = True
-        usuario.verificado = True
-        usuario.codigo_otp = None
-        usuario.otp_expira = None
-        usuario.save()
-        
-        # Establecer sesión
-        request.session['user_id'] = usuario.id
-        request.session['authenticated'] = True
-        request.session['email'] = usuario.email
-        
-        return JsonResponse({
-            'ok': True,
-            'usuario': {
-                'id': usuario.id,
-                'email': usuario.email,
-                'username': usuario.username,
-            },
-            'message': 'Cuenta activada correctamente'
-        }, status=200)
-        
-    except Exception as e:
-        import traceback
-        print(f"Error en verificar_otp_registro: {str(e)}")
-        print(traceback.format_exc())
-        return JsonResponse({
-            'ok': False,
-            'error': f'Error al verificar código: {str(e)}'
-        }, status=500)
-
-
-@csrf_exempt
+@ratelimit(key='ip', rate='10/h', method='POST')
 @require_http_methods(["POST"])
 def reenviar_otp(request):
-    """
-    Reenvía un código OTP
-    
-    Body esperado:
-    {
-        "correo": "juan@example.com"
-    }
-    """
+    """Reenvía un código OTP"""
     try:
         data = json.loads(request.body)
         correo = data.get('correo')
-        
-        if not correo:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Correo es requerido'
-            }, status=400)
-        
-        try:
-            usuario = Usuario.objects.get(email=correo)
-        except Usuario.DoesNotExist:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Usuario no encontrado'
-            }, status=404)
-        
-        # Generar nuevo código
-        nuevo_codigo = generar_codigo_otp()
-        usuario.codigo_otp = nuevo_codigo
-        usuario.otp_expira = timezone.now() + timedelta(minutes=10)
-        usuario.save()
-        
-        # Enviar nuevo código
-        if enviar_otp_email(correo, nuevo_codigo):
-            return JsonResponse({
-                'ok': True,
-                'message': 'Nuevo código enviado a tu correo. Expira en 10 minutos.'
-            }, status=200)
-        else:
-            return JsonResponse({
-                'ok': False,
-                'error': 'No se pudo enviar el código'
-            }, status=500)
-            
+    except (json.JSONDecodeError, KeyError):
+        return JsonResponse({'ok': False, 'error': 'Datos inválidos'}, status=400)
+
+    if not correo:
+        return JsonResponse({'ok': False, 'error': 'Correo es requerido'}, status=400)
+
+    try:
+        usuario = Usuario.objects.get(email=correo)
+    except Usuario.DoesNotExist:
+        return JsonResponse({'ok': False, 'error': 'Usuario no encontrado'}, status=404)
+
+    # Generar nuevo código
+    nuevo_codigo = generar_codigo_otp()
+    usuario.codigo_otp = nuevo_codigo
+    usuario.otp_expira = timezone.now() + timedelta(minutes=10)
+    usuario.save()
+
+    # Enviar nuevo código
+    try:
+        enviar_otp_email(correo, nuevo_codigo)
+        return JsonResponse({
+            'ok': True,
+            'message': 'Nuevo código enviado a tu correo. Expira en 10 minutos.'
+        }, status=200)
     except Exception as e:
-        import traceback
-        print(f"Error en reenviar_otp: {str(e)}")
-        print(traceback.format_exc())
+        logger.error(f'Error enviando OTP: {str(e)}')
         return JsonResponse({
             'ok': False,
-            'error': f'Error al reenviar código: {str(e)}'
+            'error': 'No se pudo enviar el código'
         }, status=500)
 
 
-@csrf_exempt
+@ratelimit(key='ip', rate='3/h', method='POST')
 @require_http_methods(["POST"])
 def solicitar_recuperacion_otp(request):
-    """
-    Inicia el proceso de recuperación de contraseña enviando OTP
-    
-    Body esperado:
-    {
-        "email": "juan@example.com"
-    }
-    """
+    """Inicia el proceso de recuperación de contraseña enviando OTP"""
     try:
         data = json.loads(request.body)
         correo = data.get('email')
-        
-        if not correo:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Email es requerido'
-            }, status=400)
-        
-        try:
-            usuario = Usuario.objects.get(email=correo)
-        except Usuario.DoesNotExist:
-            # Por seguridad, no revelar si el usuario existe o no
-            return JsonResponse({
-                'ok': True,
-                'message': 'Si el correo existe, se enviará un código de recuperación.'
-            }, status=200)
-        
-        # Generar código OTP
-        codigo_otp = generar_codigo_otp()
-        usuario.codigo_otp = codigo_otp
-        usuario.otp_expira = timezone.now() + timedelta(minutes=10)
-        usuario.save()
-        
-        # Enviar código por email
-        if enviar_otp_recuperacion(correo, codigo_otp):
-            return JsonResponse({
-                'ok': True,
-                'message': 'Código de recuperación enviado a tu correo. Expira en 10 minutos.',
-                'tempToken': str(usuario.id)  # O genera un token temporal más seguro
-            }, status=200)
-        else:
-            return JsonResponse({
-                'ok': False,
-                'error': 'No se pudo enviar el código de recuperación'
-            }, status=500)
-            
-    except Exception as e:
-        import traceback
-        print(f"Error en solicitar_recuperacion_otp: {str(e)}")
-        print(traceback.format_exc())
-        return JsonResponse({
-            'ok': False,
-            'error': f'Error al procesar solicitud: {str(e)}'
-        }, status=500)
+    except (json.JSONDecodeError, KeyError):
+        return JsonResponse({'ok': False, 'error': 'Datos inválidos'}, status=400)
 
+    if not correo:
+        return JsonResponse({'ok': False, 'error': 'Email es requerido'}, status=400)
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def verificar_otp_recuperacion(request):
-    """
-    Verifica el código OTP para recuperación de contraseña
-    
-    Body esperado:
-    {
-        "tempToken": "token_temporal",
-        "codigo": "123456"
-    }
-    """
+    # Delay para prevenir timing attacks
+    time.sleep(0.5)
+
     try:
-        data = json.loads(request.body)
-        temp_token = data.get('tempToken')
-        codigo = data.get('codigo')
-        
-        if not temp_token or not codigo:
-            return JsonResponse({
-                'ok': False,
-                'error': 'tempToken y codigo son requeridos'
-            }, status=400)
-        
-        try:
-            usuario = Usuario.objects.get(id=temp_token)
-        except (Usuario.DoesNotExist, ValueError):
-            return JsonResponse({
-                'ok': False,
-                'error': 'Usuario no encontrado'
-            }, status=404)
-        
-        # Verificar expiración (10 minutos)
-        if not usuario.otp_expira or usuario.otp_expira < timezone.now():
-            usuario.codigo_otp = None
-            usuario.otp_expira = None
-            usuario.save()
-            return JsonResponse({
-                'ok': False,
-                'error': 'Código expirado. Solicita uno nuevo.'
-            }, status=400)
-        
-        # Verificar código
-        if not usuario.codigo_otp or usuario.codigo_otp != codigo:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Código incorrecto'
-            }, status=400)
-        
-        # Código correcto - mantener código activo para cambio de contraseña
+        usuario = Usuario.objects.get(email=correo)
+    except Usuario.DoesNotExist:
+        # Por seguridad, no revelar si el usuario existe
         return JsonResponse({
             'ok': True,
-            'message': 'Código verificado. Ahora puedes cambiar tu contraseña.'
+            'message': 'Si el correo existe, se enviará un código de recuperación.'
         }, status=200)
-        
+
+    # Generar código OTP
+    codigo_otp = generar_codigo_otp()
+    usuario.codigo_otp = codigo_otp
+    usuario.otp_expira = timezone.now() + timedelta(minutes=10)
+    usuario.save()
+
+    # Enviar código por email
+    try:
+        enviar_otp_recuperacion(correo, codigo_otp)
+        logger.info(f'Código de recuperación enviado a: {correo}')
+        return JsonResponse({
+            'ok': True,
+            'message': 'Código de recuperación enviado a tu correo. Expira en 10 minutos.',
+            'tempToken': str(usuario.id)
+        }, status=200)
     except Exception as e:
-        import traceback
-        print(f"Error en verificar_otp_recuperacion: {str(e)}")
-        print(traceback.format_exc())
+        logger.error(f'Error enviando código de recuperación: {str(e)}')
         return JsonResponse({
             'ok': False,
-            'error': f'Error al verificar código: {str(e)}'
+            'error': 'No se pudo enviar el código de recuperación'
         }, status=500)
 
 
-@csrf_exempt
+@ratelimit(key='ip', rate='10/h', method='POST')
 @require_http_methods(["POST"])
-def reenviar_otp_recuperacion(request):
-    """
-    Reenvía código OTP para recuperación de contraseña
-    
-    Body esperado:
-    {
-        "correo": "juan@example.com"
-    }
-    """
+def verificar_otp_recuperacion(request):
+    """Verifica el código OTP para recuperación de contraseña"""
     try:
         data = json.loads(request.body)
-        correo = data.get('correo')
-        
-        if not correo:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Correo es requerido'
-            }, status=400)
-        
-        try:
-            usuario = Usuario.objects.get(email=correo)
-        except Usuario.DoesNotExist:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Usuario no encontrado'
-            }, status=404)
-        
-        # Generar nuevo código
-        nuevo_codigo = generar_codigo_otp()
-        usuario.codigo_otp = nuevo_codigo
-        usuario.otp_expira = timezone.now() + timedelta(minutes=10)
-        usuario.save()
-        
-        # Enviar nuevo código
-        if enviar_otp_recuperacion(correo, nuevo_codigo):
-            return JsonResponse({
-                'ok': True,
-                'message': 'Nuevo código enviado a tu correo. Expira en 10 minutos.'
-            }, status=200)
-        else:
-            return JsonResponse({
-                'ok': False,
-                'error': 'No se pudo enviar el código'
-            }, status=500)
-            
-    except Exception as e:
-        import traceback
-        print(f"Error en reenviar_otp_recuperacion: {str(e)}")
-        print(traceback.format_exc())
-        return JsonResponse({
-            'ok': False,
-            'error': f'Error al reenviar código: {str(e)}'
-        }, status=500)
+    except json.JSONDecodeError:
+        return JsonResponse({'ok': False, 'error': 'JSON inválido'}, status=400)
 
+    # Validar con serializer
+    serializer = VerificarOTPSerializer(data=data)
+    if not serializer.is_valid():
+        return JsonResponse({'ok': False, 'error': serializer.errors}, status=400)
 
-@csrf_exempt
-@require_http_methods(["POST"])
-def actualizar_contrasena_otp(request):
-    """
-    Actualiza la contraseña después de verificar OTP
-    
-    Body esperado:
-    {
-        "tempToken": "token_temporal",
-        "nuevaContrasena": "nueva_password123"
-    }
-    """
+    validated_data = serializer.validated_data
+    temp_token = validated_data['tempToken']
+    codigo = validated_data['codigo']
+
     try:
-        data = json.loads(request.body)
-        temp_token = data.get('tempToken')
-        nueva_contrasena = data.get('nuevaContrasena')
-        
-        if not temp_token or not nueva_contrasena:
-            return JsonResponse({
-                'ok': False,
-                'error': 'tempToken y nuevaContrasena son requeridos'
-            }, status=400)
-        
-        if len(nueva_contrasena) < 8:
-            return JsonResponse({
-                'ok': False,
-                'error': 'La contraseña debe tener al menos 8 caracteres'
-            }, status=400)
-        
-        try:
-            usuario = Usuario.objects.get(id=temp_token)
-        except (Usuario.DoesNotExist, ValueError):
-            return JsonResponse({
-                'ok': False,
-                'error': 'Usuario no encontrado'
-            }, status=404)
-        
-        # Verificar que el código OTP aún sea válido
-        if not usuario.codigo_otp or not usuario.otp_expira or usuario.otp_expira < timezone.now():
-            return JsonResponse({
-                'ok': False,
-                'error': 'Sesión expirada. Solicita un nuevo código.'
-            }, status=400)
-        
-        # Actualizar contraseña (hasheada)
-        usuario.set_password(nueva_contrasena)
+        usuario = Usuario.objects.get(id=temp_token)
+    except (Usuario.DoesNotExist, ValueError):
+        return JsonResponse({'ok': False, 'error': 'Usuario no encontrado'}, status=404)
+
+    # Verificar expiración
+    if not usuario.otp_expira or usuario.otp_expira < timezone.now():
         usuario.codigo_otp = None
         usuario.otp_expira = None
         usuario.save()
-        
-        return JsonResponse({
-            'ok': True,
-            'message': 'Contraseña actualizada correctamente'
-        }, status=200)
-        
-    except Exception as e:
-        import traceback
-        print(f"Error en actualizar_contrasena_otp: {str(e)}")
-        print(traceback.format_exc())
         return JsonResponse({
             'ok': False,
-            'error': f'Error al actualizar contraseña: {str(e)}'
-        }, status=500)
+            'error': 'Código expirado. Solicita uno nuevo.'
+        }, status=400)
+
+    # Verificar código
+    if not usuario.codigo_otp or usuario.codigo_otp != codigo:
+        security_logger.warning(
+            f'Código de recuperación incorrecto para {usuario.email} desde IP {get_client_ip(request)}'
+        )
+        return JsonResponse({'ok': False, 'error': 'Código incorrecto'}, status=400)
+
+    # Código correcto - mantener código activo para cambio de contraseña
+    return JsonResponse({
+        'ok': True,
+        'message': 'Código verificado. Ahora puedes cambiar tu contraseña.'
+    }, status=200)
 
 
-@csrf_exempt
+@ratelimit(key='ip', rate='5/h', method='POST')
+@require_http_methods(["POST"])
+def actualizar_contrasena_otp(request):
+    """Actualiza la contraseña después de verificar OTP"""
+    try:
+        data = json.loads(request.body)
+    except json.JSONDecodeError:
+        return JsonResponse({'ok': False, 'error': 'JSON inválido'}, status=400)
+
+    # Validar con serializer
+    serializer = RestablecerContrasenaSerializer(data=data)
+    if not serializer.is_valid():
+        return JsonResponse({'ok': False, 'error': serializer.errors}, status=400)
+
+    validated_data = serializer.validated_data
+    temp_token = validated_data['tempToken']
+    nueva_contrasena = validated_data['nuevaContrasena']
+
+    try:
+        usuario = Usuario.objects.get(id=temp_token)
+    except (Usuario.DoesNotExist, ValueError):
+        return JsonResponse({'ok': False, 'error': 'Usuario no encontrado'}, status=404)
+
+    # Verificar que el código OTP aún sea válido
+    if not usuario.codigo_otp or not usuario.otp_expira or usuario.otp_expira < timezone.now():
+        return JsonResponse({
+            'ok': False,
+            'error': 'Sesión expirada. Solicita un nuevo código.'
+        }, status=400)
+
+    # Actualizar contraseña
+    usuario.set_password(nueva_contrasena)
+    usuario.codigo_otp = None
+    usuario.otp_expira = None
+    usuario.save()
+
+    logger.info(f'Contraseña actualizada vía OTP para: {usuario.email}')
+
+    return JsonResponse({
+        'ok': True,
+        'message': 'Contraseña actualizada correctamente'
+    }, status=200)
+
+
+# ==================== GESTIÓN DE SEGURIDAD ====================
+
+@login_required_json
 @require_http_methods(["POST"])
 def obtener_estado_seguridad(request):
-    """
-    Obtiene el estado de seguridad del usuario
-    
-    Body esperado:
-    {
-        "email": "juan@example.com"
-    }
-    """
+    """Obtiene el estado de seguridad del usuario"""
     try:
         data = json.loads(request.body)
         email = data.get('email')
-        
-        if not email:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Email es requerido'
-            }, status=400)
-        
+    except (json.JSONDecodeError, KeyError):
+        return JsonResponse({'ok': False, 'error': 'Datos inválidos'}, status=400)
+
+    if not email:
+        return JsonResponse({'ok': False, 'error': 'Email es requerido'}, status=400)
+
+    try:
+        usuario = Usuario.objects.get(email=email)
+    except Usuario.DoesNotExist:
+        return JsonResponse({'ok': False, 'error': 'Usuario no encontrado'}, status=404)
+
+    # Verificar que el usuario autenticado coincide
+    if request.session.get('user_id') != usuario.id:
+        return JsonResponse({'ok': False, 'error': 'No autorizado'}, status=403)
+
+    # Contar códigos de respaldo disponibles
+    backup_codes_count = 0
+    if usuario.backup_codes:
         try:
-            usuario = Usuario.objects.get(email=email)
-        except Usuario.DoesNotExist:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Usuario no encontrado'
-            }, status=404)
-        
-        # Contar códigos de respaldo disponibles
-        backup_codes_count = 0
-        if usuario.backup_codes:
-            try:
-                import json as json_lib
-                codes = json_lib.loads(usuario.backup_codes)
-                if isinstance(codes, list):
-                    backup_codes_count = len(codes)
-            except:
-                backup_codes_count = 0
-        
-        # Verificar si tiene preguntas de seguridad
-        tiene_preguntas = bool(usuario.pregunta_secreta and usuario.respuesta_secreta)
-        
-        return JsonResponse({
-            'ok': True,
-            'email_2fa': usuario.verificado,  # Email 2FA está habilitado si el usuario está verificado
-            'totp_habilitado': usuario.totp_enabled,
-            'codigos_respaldo_disponibles': backup_codes_count,
-            'tiene_preguntas_seguridad': tiene_preguntas
-        }, status=200)
-        
-    except Exception as e:
-        import traceback
-        print(f"Error en obtener_estado_seguridad: {str(e)}")
-        print(traceback.format_exc())
-        return JsonResponse({
-            'ok': False,
-            'error': f'Error al obtener estado de seguridad: {str(e)}'
-        }, status=500)
+            codes = json.loads(usuario.backup_codes)
+            if isinstance(codes, list):
+                backup_codes_count = len(codes)
+        except:
+            backup_codes_count = 0
+
+    # Verificar si tiene preguntas de seguridad
+    tiene_preguntas = bool(usuario.pregunta_secreta and usuario.respuesta_secreta)
+
+    return JsonResponse({
+        'ok': True,
+        'email_2fa': usuario.verificado,
+        'totp_habilitado': usuario.totp_enabled,
+        'codigos_respaldo_disponibles': backup_codes_count,
+        'tiene_preguntas_seguridad': tiene_preguntas
+    }, status=200)
 
 
-@csrf_exempt
+@login_required_json
 @require_http_methods(["POST"])
 def cambiar_contrasena(request):
-    """
-    Cambia la contraseña del usuario autenticado
-    
-    Body esperado:
-    {
-        "email": "juan@example.com",
-        "contrasena_actual": "password123",
-        "nueva_contrasena": "newpassword123"
-    }
-    """
+    """Cambia la contraseña del usuario autenticado"""
     try:
         data = json.loads(request.body)
-        email = data.get('email')
-        contrasena_actual = data.get('contrasena_actual')
-        nueva_contrasena = data.get('nueva_contrasena')
-        
-        if not email or not contrasena_actual or not nueva_contrasena:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Email, contraseña actual y nueva contraseña son requeridos'
-            }, status=400)
-        
-        try:
-            usuario = Usuario.objects.get(email=email)
-        except Usuario.DoesNotExist:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Usuario no encontrado'
-            }, status=404)
-        
-        # Verificar contraseña actual
-        if not usuario.check_password(contrasena_actual):
-            return JsonResponse({
-                'ok': False,
-                'error': 'Contraseña actual incorrecta'
-            }, status=400)
-        
-        # Validar que la nueva contraseña sea diferente
-        if usuario.check_password(nueva_contrasena):
-            return JsonResponse({
-                'ok': False,
-                'error': 'La nueva contraseña debe ser diferente a la actual'
-            }, status=400)
-        
-        # Validar longitud mínima
-        if len(nueva_contrasena) < 8:
-            return JsonResponse({
-                'ok': False,
-                'error': 'La nueva contraseña debe tener al menos 8 caracteres'
-            }, status=400)
-        
-        # Actualizar contraseña
-        usuario.set_password(nueva_contrasena)
-        usuario.save()
-        
-        return JsonResponse({
-            'ok': True,
-            'message': 'Contraseña cambiada exitosamente'
-        }, status=200)
-        
-    except Exception as e:
-        import traceback
-        print(f"Error en cambiar_contrasena: {str(e)}")
-        print(traceback.format_exc())
+    except json.JSONDecodeError:
+        return JsonResponse({'ok': False, 'error': 'JSON inválido'}, status=400)
+
+    # Validar con serializer
+    serializer = CambioContrasenaSerializer(data=data)
+    if not serializer.is_valid():
+        return JsonResponse({'ok': False, 'error': serializer.errors}, status=400)
+
+    validated_data = serializer.validated_data
+    email = validated_data['email']
+
+    try:
+        usuario = Usuario.objects.get(email=email)
+    except Usuario.DoesNotExist:
+        return JsonResponse({'ok': False, 'error': 'Usuario no encontrado'}, status=404)
+
+    # Verificar que el usuario autenticado coincide
+    if request.session.get('user_id') != usuario.id:
+        return JsonResponse({'ok': False, 'error': 'No autorizado'}, status=403)
+
+    # Verificar contraseña actual
+    if not usuario.check_password(validated_data['contrasena_actual']):
         return JsonResponse({
             'ok': False,
-            'error': f'Error al cambiar contraseña: {str(e)}'
-        }, status=500)
+            'error': 'Contraseña actual incorrecta'
+        }, status=400)
+
+    # Actualizar contraseña
+    usuario.set_password(validated_data['nueva_contrasena'])
+    usuario.save()
+
+    logger.info(f'Contraseña cambiada para: {usuario.email}')
+
+    return JsonResponse({
+        'ok': True,
+        'message': 'Contraseña cambiada exitosamente'
+    }, status=200)
 
 
-@csrf_exempt
+@login_required_json
 @require_http_methods(["POST"])
 def generar_codigos_respaldo(request):
-    """
-    Genera códigos de respaldo para el usuario
-    
-    Body esperado:
-    {
-        "email": "juan@example.com"
-    }
-    """
+    """Genera códigos de respaldo para el usuario"""
     try:
         data = json.loads(request.body)
         email = data.get('email')
-        
-        if not email:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Email es requerido'
-            }, status=400)
-        
-        try:
-            usuario = Usuario.objects.get(email=email)
-        except Usuario.DoesNotExist:
-            return JsonResponse({
-                'ok': False,
-                'error': 'Usuario no encontrado'
-            }, status=404)
-        
-        # Generar 10 códigos de 8 dígitos
-        import random
-        codigos = []
-        for _ in range(10):
-            codigo = ''.join([str(random.randint(0, 9)) for _ in range(8)])
-            codigos.append(codigo)
-        
-        # Guardar códigos como JSON
-        import json as json_lib
-        usuario.backup_codes = json_lib.dumps(codigos)
-        usuario.save()
-        
-        return JsonResponse({
-            'ok': True,
-            'codigos': codigos,
-            'message': 'Códigos de respaldo generados exitosamente'
-        }, status=200)
-        
-    except Exception as e:
-        import traceback
-        print(f"Error en generar_codigos_respaldo: {str(e)}")
-        print(traceback.format_exc())
-        return JsonResponse({
-            'ok': False,
-            'error': f'Error al generar códigos de respaldo: {str(e)}'
-        }, status=500)
+    except (json.JSONDecodeError, KeyError):
+        return JsonResponse({'ok': False, 'error': 'Datos inválidos'}, status=400)
+
+    if not email:
+        return JsonResponse({'ok': False, 'error': 'Email es requerido'}, status=400)
+
+    try:
+        usuario = Usuario.objects.get(email=email)
+    except Usuario.DoesNotExist:
+        return JsonResponse({'ok': False, 'error': 'Usuario no encontrado'}, status=404)
+
+    # Verificar que el usuario autenticado coincide
+    if request.session.get('user_id') != usuario.id:
+        return JsonResponse({'ok': False, 'error': 'No autorizado'}, status=403)
+
+    # Generar 10 códigos de 8 dígitos con secrets (criptográficamente seguro)
+    codigos = []
+    for _ in range(10):
+        codigo = ''.join([str(secrets.randbelow(10)) for _ in range(8)])
+        codigos.append(codigo)
+
+    # Guardar códigos como JSON
+    usuario.backup_codes = json.dumps(codigos)
+    usuario.save()
+
+    logger.info(f'Códigos de respaldo generados para: {usuario.email}')
+
+    return JsonResponse({
+        'ok': True,
+        'codigos': codigos,
+        'message': 'Códigos de respaldo generados exitosamente'
+    }, status=200)

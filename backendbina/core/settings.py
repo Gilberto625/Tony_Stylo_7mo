@@ -22,7 +22,16 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = config('SECRET_KEY', default='django-insecure-p&f859sfsdb#et935ty(dwxij=$6y$8_yv-l=nqi&$&)(smms_')
+# No default - fuerza configuración en producción
+try:
+    SECRET_KEY = config('SECRET_KEY')
+    if SECRET_KEY.startswith('django-insecure'):
+        raise ValueError('SECRET_KEY insegura detectada')
+except Exception:
+    if DEBUG:
+        SECRET_KEY = 'django-dev-key-ONLY-FOR-DEVELOPMENT'
+    else:
+        raise Exception('SECRET_KEY must be set in production environment')
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = config('DEBUG', default=True, cast=bool)
@@ -40,6 +49,9 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'corsheaders',  # Para Angular frontend
+    'rest_framework',  # Django REST Framework
+    'axes',  # Django Axes - protección fuerza bruta
+    'csp',  # Django CSP - Content Security Policy
     'accounts',
 ]
 
@@ -53,6 +65,8 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'axes.middleware.AxesMiddleware',  # Django Axes - debe estar después de AuthenticationMiddleware
+    'csp.middleware.CSPMiddleware',  # Content Security Policy
 ]
 
 ROOT_URLCONF = 'core.urls'
@@ -123,23 +137,7 @@ else:
     }
 
 
-# Password validation
-# https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
-
-AUTH_PASSWORD_VALIDATORS = [
-    {
-        'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
-    },
-    {
-        'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
-    },
-    {
-        'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
-    },
-    {
-        'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
-    },
-]
+# Password validation - Configuración movida al final del archivo (línea 300)
 
 
 # Internationalization
@@ -274,6 +272,216 @@ CSRF_COOKIE_SECURE = not DEBUG
 
 CSRF_COOKIE_HTTPONLY = False  # Angular necesita leer el token
 
+# ==================== CONFIGURACIONES DE SEGURIDAD ====================
 
+# Password Hashers - Usar Argon2 (más seguro que PBKDF2)
+PASSWORD_HASHERS = [
+    'django.contrib.auth.hashers.Argon2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2PasswordHasher',
+    'django.contrib.auth.hashers.PBKDF2SHA1PasswordHasher',
+]
 
+# Password Validation - Políticas de contraseña robustas
+AUTH_PASSWORD_VALIDATORS = [
+    {
+        'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
+    },
+    {
+        'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
+        'OPTIONS': {
+            'min_length': 8,
+        }
+    },
+    {
+        'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
+    },
+    {
+        'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
+    },
+]
 
+# ==================== SEGURIDAD HTTP ====================
+
+# HSTS (HTTP Strict Transport Security)
+SECURE_HSTS_SECONDS = 31536000 if not DEBUG else 0  # 1 año en producción
+SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG
+SECURE_HSTS_PRELOAD = not DEBUG
+
+# Otras cabeceras de seguridad
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_BROWSER_XSS_FILTER = True
+X_FRAME_OPTIONS = 'DENY'
+SECURE_SSL_REDIRECT = not DEBUG  # Forzar HTTPS en producción
+
+# Cookies seguras
+CSRF_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_SECURE = not DEBUG
+
+# Prevenir clickjacking
+X_FRAME_OPTIONS = 'SAMEORIGIN'
+
+# ==================== CONTENT SECURITY POLICY ====================
+
+CSP_DEFAULT_SRC = ("'self'",)
+CSP_SCRIPT_SRC = ("'self'", "'unsafe-inline'", "'unsafe-eval'", "https://accounts.google.com", "https://www.gstatic.com")
+CSP_STYLE_SRC = ("'self'", "'unsafe-inline'", "https://fonts.googleapis.com")
+CSP_FONT_SRC = ("'self'", "https://fonts.gstatic.com")
+CSP_IMG_SRC = ("'self'", "data:", "https:")
+CSP_CONNECT_SRC = ("'self'", "https://backendbina-1.onrender.com", "https://accounts.google.com")
+CSP_FRAME_SRC = ("https://accounts.google.com",)
+
+# ==================== DJANGO AXES - PROTECCIÓN FUERZA BRUTA ====================
+
+# Backend de autenticación - Django Axes debe estar primero
+AUTHENTICATION_BACKENDS = [
+    'axes.backends.AxesStandaloneBackend',  # Django Axes
+    'django.contrib.auth.backends.ModelBackend',  # Backend por defecto de Django
+]
+
+# Configuración de Django Axes
+AXES_FAILURE_LIMIT = 5  # Número de intentos fallidos antes de bloquear
+AXES_COOLOFF_TIME = 1  # Tiempo de bloqueo en horas
+AXES_LOCK_OUT_BY_COMBINATION_USER_AND_IP = True  # Bloquear por combinación usuario + IP
+AXES_RESET_ON_SUCCESS = True  # Resetear intentos al login exitoso
+AXES_LOCKOUT_TEMPLATE = None  # Usar respuesta JSON en lugar de template
+AXES_LOCKOUT_PARAMETERS = [["username", "email"]]  # Parámetros para trackear
+AXES_IPWARE_PROXY_COUNT = 1  # Considerar proxies para obtener IP real
+AXES_IPWARE_META_PRECEDENCE_ORDER = [
+    'HTTP_X_FORWARDED_FOR',
+    'X_FORWARDED_FOR',
+    'HTTP_CLIENT_IP',
+    'HTTP_X_REAL_IP',
+    'HTTP_X_FORWARDED',
+    'HTTP_X_CLUSTER_CLIENT_IP',
+    'HTTP_FORWARDED_FOR',
+    'HTTP_FORWARDED',
+    'HTTP_VIA',
+    'REMOTE_ADDR',
+]
+
+# ==================== SESIONES ====================
+
+# Expiración de sesión por inactividad (15 minutos)
+SESSION_COOKIE_AGE = 900  # 15 minutos
+SESSION_SAVE_EVERY_REQUEST = True  # Actualizar cookie en cada request
+SESSION_EXPIRE_AT_BROWSER_CLOSE = False
+
+# ==================== LOGGING DE SEGURIDAD ====================
+
+# Crear directorio de logs si no existe
+import os
+LOGS_DIR = BASE_DIR / 'logs'
+if not os.path.exists(LOGS_DIR):
+    os.makedirs(LOGS_DIR)
+
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'verbose': {
+            'format': '{levelname} {asctime} {module} {process:d} {thread:d} {message}',
+            'style': '{',
+        },
+        'simple': {
+            'format': '{levelname} {asctime} {message}',
+            'style': '{',
+        },
+    },
+    'filters': {
+        'require_debug_false': {
+            '()': 'django.utils.log.RequireDebugFalse',
+        },
+        'require_debug_true': {
+            '()': 'django.utils.log.RequireDebugTrue',
+        },
+    },
+    'handlers': {
+        'console': {
+            'level': 'INFO',
+            'class': 'logging.StreamHandler',
+            'formatter': 'simple',
+        },
+        'file': {
+            'level': 'INFO',
+            'class': 'logging.handlers.RotatingFileHandler',
+            'filename': LOGS_DIR / 'django.log',
+            'maxBytes': 1024 * 1024 * 15,  # 15MB
+            'backupCount': 10,
+            'formatter': 'verbose',
+        },
+        'security_file': {
+            'level': 'WARNING',
+            'class': 'logging.handlers.RotatingFileHandler',
+            'filename': LOGS_DIR / 'security.log',
+            'maxBytes': 1024 * 1024 * 15,  # 15MB
+            'backupCount': 10,
+            'formatter': 'verbose',
+        },
+        'axes_handler': {
+            'level': 'WARNING',
+            'class': 'logging.handlers.RotatingFileHandler',
+            'filename': LOGS_DIR / 'axes.log',
+            'maxBytes': 1024 * 1024 * 10,  # 10MB
+            'backupCount': 5,
+            'formatter': 'verbose',
+        },
+    },
+    'loggers': {
+        'django': {
+            'handlers': ['console', 'file'],
+            'level': 'INFO',
+            'propagate': True,
+        },
+        'security': {
+            'handlers': ['console', 'security_file'],
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'axes': {
+            'handlers': ['console', 'axes_handler'],
+            'level': 'WARNING',
+            'propagate': False,
+        },
+        'accounts': {
+            'handlers': ['console', 'file', 'security_file'],
+            'level': 'INFO',
+            'propagate': False,
+        },
+    },
+}
+
+# ==================== DJANGO REST FRAMEWORK ====================
+
+REST_FRAMEWORK = {
+    'DEFAULT_RENDERER_CLASSES': [
+        'rest_framework.renderers.JSONRenderer',
+    ],
+    'DEFAULT_PARSER_CLASSES': [
+        'rest_framework.parsers.JSONParser',
+    ],
+    'EXCEPTION_HANDLER': 'rest_framework.views.exception_handler',
+}
+
+# ==================== RATE LIMITING ====================
+
+# Configuración para django-ratelimit
+RATELIMIT_ENABLE = not DEBUG  # Activar solo en producción
+RATELIMIT_USE_CACHE = 'default'
+
+# Cache para rate limiting (usar memoria en desarrollo, Redis en producción)
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        'LOCATION': 'unique-snowflake',
+    }
+}
+
+# ==================== VALIDACIÓN DE CONFIGURACIÓN ====================
+
+# Verificar configuración crítica en producción
+if not DEBUG:
+    assert not SECRET_KEY.startswith('django-dev'), "SECRET_KEY no configurada para producción"
+    assert ALLOWED_HOSTS, "ALLOWED_HOSTS no configurado para producción"
+    assert SECURE_SSL_REDIRECT, "HTTPS no está forzado en producción"
+    assert SESSION_COOKIE_SECURE, "SESSION_COOKIE_SECURE debe ser True en producción"
+    assert CSRF_COOKIE_SECURE, "CSRF_COOKIE_SECURE debe ser True en producción"

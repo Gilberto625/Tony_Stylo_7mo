@@ -59,6 +59,12 @@ export class AuthService {
       this.currentUserSubject.next(JSON.parse(storedUser));
       this.isAuthenticatedSubject.next(true);
     }
+
+    // Obtener CSRF token al inicializar el servicio
+    this.getCsrfToken().subscribe({
+      next: () => console.log('CSRF token obtenido'),
+      error: (err) => console.error('Error obteniendo CSRF token:', err)
+    });
   }
 
   /**
@@ -212,9 +218,31 @@ export class AuthService {
   }
 
   /**
-   * Cerrar sesión
+   * Cerrar sesión - ahora llama al backend para invalidar la sesión
    */
-  logout(): void {
+  logout(): Observable<any> {
+    return this.http.post(
+      `${this.apiUrl}/logout/`,
+      {},
+      {
+        headers: this.getHeaders(),
+        withCredentials: true
+      }
+    ).pipe(
+      tap(() => {
+        // Limpiar estado local
+        this.currentUserSubject.next(null);
+        this.isAuthenticatedSubject.next(false);
+        localStorage.removeItem('currentUser');
+      })
+    );
+  }
+
+  /**
+   * Cerrar sesión solo localmente (sin llamar backend)
+   * Usar solo si el backend no está disponible
+   */
+  logoutLocal(): void {
     this.currentUserSubject.next(null);
     this.isAuthenticatedSubject.next(false);
     localStorage.removeItem('currentUser');
